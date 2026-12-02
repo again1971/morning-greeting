@@ -38,11 +38,22 @@ def card_image_url(out):
 def main():
     today = datetime.now(KST).strftime("%Y-%m-%d")
     state = load_state()
-    if state.get("lottoLastSentDate") == today and os.environ.get("FORCE") != "true":
-        log(f"오늘({today})은 이미 로또 번호 발송됨 → 건너뜀")
-        return
-
     out = json.loads((ROOT / "lotto_out.json").read_text(encoding="utf-8"))
+
+    def already_sent(st):
+        # 같은 날 또는 같은 회차를 이미 보냈으면 건너뜀 (2026-12-03: 수요일 예약이 목요일 새벽에 늦게 시작돼도 중복 발송 안 되게)
+        if os.environ.get("FORCE") == "true":
+            return False
+        if st.get("lottoLastSentDate") == today:
+            log(f"오늘({today})은 이미 로또 번호 발송됨 → 건너뜀")
+            return True
+        if st.get("lottoLastSentRound") == out["round"]:
+            log(f"{out['round']}회 번호는 이미 발송됨 → 건너뜀")
+            return True
+        return False
+
+    if already_sent(state):
+        return
 
     if os.environ.get("NO_WAIT") != "true":  # 금요일 12:00 KST까지 대기
         now = datetime.now(KST)
@@ -52,8 +63,7 @@ def main():
             time.sleep(secs)
         # 기다리는 동안 아침인사 등이 state.json을 바꿨을 수 있으니 최신으로 받고 다시 확인
         subprocess.run(["git", "pull", "-q", "--rebase"], check=False)
-        if load_state().get("lottoLastSentDate") == today and os.environ.get("FORCE") != "true":
-            log(f"오늘({today})은 이미 로또 번호 발송됨 → 건너뜀")
+        if already_sent(load_state()):
             return
 
     token = kakao_access_token()
@@ -89,6 +99,7 @@ def main():
 
     state = load_state()
     state["lottoLastSentDate"] = today
+    state["lottoLastSentRound"] = out["round"]
     save_state(state)
     log(f"로또 {out['round']}회 추천번호 발송 성공")
 
