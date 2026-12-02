@@ -93,6 +93,20 @@ jobs:
           git add state.json
           git diff --cached --quiet || (git commit -q -m "발송 완료 $(date +%F)" && git pull -q --rebase && git push -q)
 
+      - name: 수요일이면 로또 발송 깨우기
+        # 로또 예약 실행은 GitHub이 자주 건너뛰거나 15시간씩 늦게 시작함(11/25, 12/2).
+        # 아침인사는 이어달리기 덕에 매일 오므로, 수요일 아침 발송 뒤 로또 발송을 대신 실행시킴.
+        # 로또 쪽은 12:00까지 기다렸다 보내고, 이미 보낸 회차면 알아서 건너뜀.
+        if: steps.wait.outputs.relay != 'true' && steps.wait.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(TZ=Asia/Seoul date +%u)" = "3" ]; then
+            gh workflow run lotto.yml --repo "$GITHUB_REPOSITORY" --ref main -f force=false -f no_wait=false
+            echo "로또 발송 실행 요청 완료"
+          fi
+
       - name: 카카오 refresh token 자동 갱신
         if: always()
         env:
