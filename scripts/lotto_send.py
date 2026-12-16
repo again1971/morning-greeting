@@ -10,7 +10,7 @@ from pathlib import Path
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from morning import KST, ROOT, kakao_access_token, load_state, log, save_state  # noqa: E402
+from morning import KST, ROOT, kakao_access_token, kakao_post, load_state, log, save_state  # noqa: E402
 
 RESULT_URL = "https://www.dhlottery.co.kr/lt645/result"
 
@@ -88,9 +88,9 @@ def main():
     templates.append(text_template)
 
     for template in templates:
-        r = requests.post("https://kapi.kakao.com/v2/api/talk/memo/default/send",
-                          headers={"Authorization": f"Bearer {token}"},
-                          data={"template_object": json.dumps(template, ensure_ascii=False)}, timeout=20)
+        r = kakao_post("https://kapi.kakao.com/v2/api/talk/memo/default/send",
+                       headers={"Authorization": f"Bearer {token}"},
+                       data={"template_object": json.dumps(template, ensure_ascii=False)})
         log(f"카카오 응답({template['object_type']}):", r.status_code, r.text[:300])
         if r.status_code == 200 and r.json().get("result_code") == 0:
             break
