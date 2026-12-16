@@ -372,6 +372,22 @@ def cmd_generate():
 
 
 # ---------------------------------------------------------------- send
+def kakao_post(url, **kw):
+    """카카오 서버 요청을 연결 오류·서버 오류(5xx)일 때 몇 번 더 시도 (2026-12-16: kauth.kakao.com 연결 시간 초과로 로또 발송 실패)"""
+    waits = [30, 60, 120, 180, 240]  # 최대 약 10분
+    for i in range(len(waits) + 1):
+        try:
+            r = requests.post(url, timeout=20, **kw)
+            if r.status_code < 500 or i == len(waits):
+                return r
+            log(f"카카오 서버 오류 {r.status_code} → {waits[i]}초 뒤 다시 시도 ({i + 1}/{len(waits)})")
+        except requests.exceptions.RequestException as e:
+            if i == len(waits):
+                raise
+            log(f"카카오 연결 실패({type(e).__name__}) → {waits[i]}초 뒤 다시 시도 ({i + 1}/{len(waits)})")
+        time.sleep(waits[i])
+
+
 def kakao_access_token():
     data = {
         "grant_type": "refresh_token",
@@ -380,7 +396,7 @@ def kakao_access_token():
     }
     if os.environ.get("KAKAO_CLIENT_SECRET"):
         data["client_secret"] = os.environ["KAKAO_CLIENT_SECRET"]
-    r = requests.post("https://kauth.kakao.com/oauth/token", data=data, timeout=20)
+    r = kakao_post("https://kauth.kakao.com/oauth/token", data=data)
     if r.status_code != 200:
         raise SystemExit(f"카카오 토큰 갱신 실패: {r.status_code} {r.text[:300]}")
     j = r.json()
