@@ -211,7 +211,24 @@ def search_photos(query, key):
         return []
 
 
+def download_photo(p):
+    """사진을 실제로 내려받아 봄. 크기별 주소를 차례로 시도하고, 다 실패하면 None."""
+    for size in ("landscape", "large2x", "large", "original"):
+        url = p.get("src", {}).get(size)
+        if not url:
+            continue
+        try:
+            img = get(url, retries=2).content
+            if len(img) > 10_000:  # 너무 작은 응답(오류 페이지 등)은 사진으로 안 봄
+                return img
+        except Exception as e:
+            log(f"[photo download {p.get('id')} {size}] 실패:", e)
+    return None
+
+
 def find_scenic_photo(state):
+    """명소 로테이션 순서대로, '실제로 내려받아지는' 새 사진을 찾음.
+    (12/18: 사진은 골랐는데 다운로드가 422로 실패해서 사진 없는 카드가 나간 문제 대응)"""
     key = os.environ.get("PEXELS_API_KEY", "")
     used = set(state.get("usedPhotoIds", []))
     qi = int(state.get("queryIndex", 0))
@@ -220,23 +237,22 @@ def find_scenic_photo(state):
         state["usedPhotoIds"] = (state.get("usedPhotoIds", []) + [pid])[-300:]
 
     n = len(LANDMARK_QUERIES)
-    for attempt in range(n):
-        idx = (qi + attempt) % n
-        country, query = LANDMARK_QUERIES[idx]
-        fresh = next((p for p in search_photos(query, key) if p["id"] not in used), None)
-        if fresh:
-            state["queryIndex"] = (idx + 1) % n
-            remember(fresh["id"])
-            return {"url": fresh["src"]["landscape"], "country": country, "query": query, "photoId": fresh["id"]}
-    # 모두 소진 시 기록 초기화 후 1회 재시도
-    state["usedPhotoIds"] = []
-    country, query = LANDMARK_QUERIES[qi % n]
-    photos = search_photos(query, key)
-    state["queryIndex"] = (qi + 1) % n
-    if photos:
-        remember(photos[0]["id"])
-        return {"url": photos[0]["src"]["landscape"], "country": country, "query": query, "photoId": photos[0]["id"]}
-    return {"url": "", "country": country, "query": query, "photoId": None}
+    for reset in (False, True):
+        if reset:  # 모두 소진 시 기록 초기화 후 한 바퀴 더
+            state["usedPhotoIds"], used = [], set()
+        for attempt in range(n):
+            idx = (qi + attempt) % n
+            country, query = LANDMARK_QUERIES[idx]
+            for p in search_photos(query, key):
+                if p["id"] in used:
+                    continue
+                img = download_photo(p)
+                remember(p["id"])  # 실패한 사진도 기록해서 다음에 다시 안 고름
+                used.add(p["id"])
+                if img:
+                    state["queryIndex"] = (idx + 1) % n
+                    return {"img": img, "country": country, "query": query, "photoId": p["id"]}
+    return {"img": None, "country": "", "query": "", "photoId": None}
 
 
 # ---------------------------------------------------------------- 카드 SVG (n8n 렌더러와 동일 레이아웃)
@@ -284,7 +300,7 @@ def fetch_font_b64(text):
         return None
 
 
-def build_svg(greeting, photo_url):
+def build_svg(greeting, photo_img):
     panel_w, pad, max_h = 900, 40, 640
     max_w = panel_w - pad * 2
     fs = 48
@@ -305,13 +321,9 @@ def build_svg(greeting, photo_url):
         for i, l in enumerate(lines))
 
     photo_tag = ""
-    if photo_url:
-        try:
-            img = get(photo_url).content
-            photo_tag = (f'<image href="data:image/jpeg;base64,{base64.b64encode(img).decode()}" x="0" y="{photo_y}" '
-                         f'width="900" height="{photo_h}" preserveAspectRatio="xMidYMid slice"/>')
-        except Exception as e:
-            log("[photo download] 실패:", e)
+    if photo_img:
+        photo_tag = (f'<image href="data:image/jpeg;base64,{base64.b64encode(photo_img).decode()}" x="0" y="{photo_y}" '
+                     f'width="900" height="{photo_h}" preserveAspectRatio="xMidYMid slice"/>')
 
     font_b64 = fetch_font_b64(greeting)
     font_css = (f"@font-face{{font-family:'KR';src:url(data:font/ttf;base64,{font_b64}) format('truetype');}}"
@@ -356,6 +368,15 @@ def cmd_generate():
         OUT_FILE.write_text(json.dumps({"skip": True}), encoding="utf-8")
         return
 
+    # 12/18: 06:58에 만든 카드가 카카오 접속 장애로 못 나간 뒤, 예비 실행이 카드를 새로 만들다가
+    # 사진 없는 카드가 나간 문제 대응 → 오늘 만들어 둔 카드가 있으면 새로 만들지 않고 그걸 보냄
+    made = sorted(f for f in IMAGES_DIR.glob(f"{today}_*.png") if f.stem[11:].isdigit())
+    if made and os.environ.get("FORCE") != "true":
+        log("오늘 만들어 둔 카드 재사용:", made[-1].name)
+        OUT_FILE.write_text(json.dumps({"skip": False, "image": f"images/{made[-1].name}"}, ensure_ascii=False),
+                            encoding="utf-8")
+        return
+
     greeting, sky = compose_greeting(now)
     log("----- 문구 -----\n" + greeting + "\n----------------")
     photo = find_scenic_photo(state)
@@ -364,7 +385,7 @@ def cmd_generate():
     IMAGES_DIR.mkdir(exist_ok=True)
     prune_old_images()
     name = f"{today}_{now.strftime('%H%M%S')}.png"
-    render_png(build_svg(greeting, photo["url"]), IMAGES_DIR / name)
+    render_png(build_svg(greeting, photo.pop("img")), IMAGES_DIR / name)
     save_state(state)
     OUT_FILE.write_text(json.dumps({"skip": False, "image": f"images/{name}", "greeting": greeting,
                                     "photo": photo}, ensure_ascii=False), encoding="utf-8")
@@ -374,7 +395,8 @@ def cmd_generate():
 # ---------------------------------------------------------------- send
 def kakao_post(url, **kw):
     """카카오 서버 요청을 연결 오류·서버 오류(5xx)일 때 몇 번 더 시도 (2026-12-16: kauth.kakao.com 연결 시간 초과로 로또 발송 실패)"""
-    waits = [30, 60, 120, 180, 240]  # 최대 약 10분
+    # 2026-12-30: 12/18·12/30 두 번 kauth.kakao.com 접속 장애가 14분 넘게 이어져 발송 실패 → 최대 약 1시간으로 늘림
+    waits = [30, 60, 120, 180, 300, 300, 300, 300, 300, 600, 600, 600]
     for i in range(len(waits) + 1):
         try:
             r = requests.post(url, timeout=20, **kw)
