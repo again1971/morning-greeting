@@ -411,14 +411,45 @@ function recommend(draws) {
   };
 }
 
+// 당첨번호 데이터 보충 (2026-12-30: smok95 데이터가 1255회 이후 11일째 갱신이 안 돼 1257회 발송이 멈춤)
+// 1) scripts/extra_draws.json 에 직접 적어 둔 회차를 합치고  2) 동행복권 회차 조회로 빠진 최신 회차를 받아 봄
+async function fetchJson(url, ms = 15000) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return JSON.parse(await r.text());
+  } finally { clearTimeout(t); }
+}
+
+function mergeDraws(draws, extra, source) {
+  const have = new Set(draws.map(d => d.draw_no));
+  for (const e of extra) {
+    if (!e || have.has(e.draw_no) || !Array.isArray(e.numbers) || e.numbers.length !== 6) continue;
+    draws.push({ draw_no: e.draw_no, numbers: [...e.numbers].sort((a, b) => a - b), bonus_no: e.bonus_no, date: e.date });
+    have.add(e.draw_no);
+    console.log(`[lotto data] ${e.draw_no}회 보충 (${source})`);
+  }
+  draws.sort((a, b) => a.draw_no - b.draw_no);
+  return draws;
+}
+
+function expectedLatestRound(draws) {
+  // 마지막 회차 날짜에서 토요일 21:00(KST)이 지날 때마다 1회씩 더해 지금 나와 있어야 할 최신 회차를 계산
+  const last = draws[draws.length - 1];
+  const base = new Date(last.date).getTime();
+  const kstNow = Date.now() + 9 * 3600e3;
+  const weeks = Math.floor((kstNow - (base + 21 * 3600e3)) / (7 * 86400e3));
+  return last.draw_no + Math.max(0, weeks);
+}
+
 async function main() {
   const fs = require('fs');
+  const path = require('path');
   let draws;
   for (let i = 0; i < 3; i++) {
     try {
-      const r = await fetch('https://smok95.github.io/lotto/results/all.json');
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      draws = await r.json();
+      draws = await fetchJson('https://smok95.github.io/lotto/results/all.json', 30000);
       break;
     } catch (e) {
       console.log('[lotto data] 실패:', e.message);
@@ -426,6 +457,33 @@ async function main() {
     }
   }
   if (!draws) throw new Error('로또 당첨 데이터를 가져오지 못했습니다');
+  draws = [...draws].sort((a, b) => a.draw_no - b.draw_no);
+
+  const extraFile = path.join(__dirname, 'extra_draws.json');
+  if (fs.existsSync(extraFile)) {
+    try { mergeDraws(draws, JSON.parse(fs.readFileSync(extraFile, 'utf8')), 'extra_draws.json'); }
+    catch (e) { console.log('[lotto data] extra_draws.json 읽기 실패:', e.message); }
+  }
+
+  let want = expectedLatestRound(draws);
+  while (draws[draws.length - 1].draw_no < want) {
+    const n = draws[draws.length - 1].draw_no + 1;
+    try {
+      const j = await fetchJson(`https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo=${n}`);
+      if (j.returnValue !== 'success') throw new Error('returnValue=' + j.returnValue);
+      mergeDraws(draws, [{ draw_no: n, numbers: [1, 2, 3, 4, 5, 6].map(k => j['drwtNo' + k]), bonus_no: j.bnusNo,
+        date: j.drwNoDate + 'T00:00:00Z' }], '동행복권');
+    } catch (e) {
+      console.log(`[lotto data] ${n}회 동행복권 조회 실패:`, e.message);
+      break;
+    }
+    want = expectedLatestRound(draws);
+  }
+  const lastNo = draws[draws.length - 1].draw_no;
+  if (lastNo < want) {
+    console.log(`::warning::당첨번호 데이터가 ${lastNo}회까지만 있습니다(지금은 ${want}회까지 나와 있어야 함). scripts/extra_draws.json에 빠진 회차를 적어 주세요.`);
+  }
+
   const out = recommend(draws);
   console.log(out.message);
   console.log('[참고] 공통 강세:', out.consensus.join(','), '| 직전 핵심번호:', JSON.stringify(out.prev_cores),
